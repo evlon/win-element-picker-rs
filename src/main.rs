@@ -21,71 +21,221 @@ use windows::{
 // CLI 定义
 // ─────────────────────────────────────────────
 
-/// Windows UI Automation - 获取指定坐标的 UI 元素及其祖先链
+/// Windows UI Automation 元素选择器 - 获取屏幕坐标处的 UI 元素及其祖先链
 ///
-/// 用于构造自动化 Selector，适合大模型分析 UI 结构。
+/// ## 主要功能
 ///
-/// 示例:
+/// element-picker 是一个用于 Windows UI 自动化测试的工具，可以：
+/// 1. 获取屏幕上指定位置的 UI 元素及其完整的祖先链结构
+/// 2. 输出 JSON/CSV/文本格式的结构化数据，便于大模型分析 UI 结构
+/// 3. 智能生成 XPath 表达式，用于自动化脚本中的元素定位
+/// 4. 通过 XPath 查询元素的位置、尺寸等属性
+///
+/// ## 使用模式
+///
+/// ### 模式 1: 通过坐标获取元素（--x/--y 或 --cursor）
+/// 获取屏幕指定位置或鼠标当前位置的 UI 元素信息。
+///
+///   # 指定坐标
 ///   element-picker --x 500 --y 400
-///   element-picker --x 500 --y 400 --format json
-///   element-picker --x 500 --y 400 --format csv
-///   element-picker --cursor --format json
+///
+///   # 使用鼠标当前位置（延迟 3 秒方便移动鼠标）
 ///   element-picker --cursor --delay 3
+///
+///   # 输出为 CSV 格式
+///   element-picker --x 500 --y 400 --format csv
+///
+///   # 只输出目标元素，不包含祖先链
+///   element-picker --x 500 --y 400 --target-only
+///
+/// ### 模式 2: 智能 XPath 生成（--smart-xpath / -s）
+/// 自动生成多个候选 XPath 表达式，按评分排序，包含祖先前缀限定以提高搜索效率。
+///
+///   element-picker --x 500 --y 400 --smart-xpath
+///   element-picker --cursor -s          # 简写形式
+///
+/// ### 模式 3: XPath 查询（--xpath）
+/// 使用 XPath 表达式查询元素的位置和属性。
+///
+///   # 通过 Name 属性查询
+///   element-picker --xpath "//Button[@Name='确定']"
+///
+///   # 通过 Placeholder 属性查询输入框
+///   element-picker --xpath "//Edit[@Placeholder='请输入用户名']"
+///
+///   # 带祖先窗口限定的查询（更高效）
+///   element-picker --xpath "//Window[@Name='微信']//Button[@Name='搜一搜']"
+///
+/// ## 输出格式说明
+///
+/// - **json** (默认): 结构化 JSON，适合程序解析和大模型处理
+/// - **csv**: 表格格式，适合 Excel 查看
+/// - **text**: 人类可读的树形结构
+/// - **selector**: 直接输出可用的 selector 路径建议
+///
+/// ## XPath 支持的属性
+///
+/// - @Name - 元素显示名称
+/// - @AutomationId - 自动化 ID（最稳定）
+/// - @ClassName - 窗口类名
+/// - @Placeholder / @PlaceholderText - 占位符文本（输入框提示文字）
+///
+/// ## XPath 支持的操作符
+///
+/// - = 等于:    //Button[@Name='确定']
+/// - != 不等于: //Button[@Name!='取消']
+/// - contains() 包含: //Button[contains(@Name, '确')]
+/// - starts-with() 开头匹配: //Edit[starts-with(@Placeholder, '请输入')]
+///
+/// ## 返回值
+///
+/// - 成功: 输出元素信息到 stdout，退出码 0
+/// - 失败: 输出错误信息到 stderr，退出码 1
 #[derive(Parser, Debug)]
 #[command(
     name = "element-picker",
     version = "0.2.0",
     author,
-    about = "获取 Windows 屏幕坐标处的 UI 元素祖先链，输出结构化数据用于构造 Selector",
+    about = "Windows UI 元素选择器 - 获取屏幕坐标处的 UI 元素及其祖先链，支持智能 XPath 生成和查询",
     long_about = None,
+    after_help = "更多文档请查阅: XPATH_GUIDE.md",
 )]
 struct Cli {
-    /// 屏幕 X 坐标（像素，相对屏幕左上角）
+    /// 屏幕 X 坐标（像素，相对于屏幕左上角）
+    ///
+    /// 与 --y 一起使用来指定屏幕上的精确位置。
+    /// 与 --cursor 互斥。
     #[arg(long, short = 'x', conflicts_with = "cursor")]
     x: Option<i32>,
 
-    /// 屏幕 Y 坐标（像素，相对屏幕左上角）
+    /// 屏幕 Y 坐标（像素，相对于屏幕左上角）
+    ///
+    /// 与 --x 一起使用来指定屏幕上的精确位置。
+    /// 与 --cursor 互斥。
     #[arg(long, short = 'y', conflicts_with = "cursor")]
     y: Option<i32>,
 
-    /// 使用当前鼠标坐标（与 --x/--y 互斥）
+    /// 使用当前鼠标光标位置（替代 --x/--y）
+    ///
+    /// 启用后，工具将获取鼠标当前所在位置的 UI 元素。
+    /// 建议配合 --delay 使用，以便有足够时间将鼠标移动到目标位置。
+    ///
+    /// 示例:
+    ///   element-picker --cursor --delay 3    # 等待 3 秒后获取鼠标位置的元素
     #[arg(long, short = 'c', conflicts_with_all = ["x", "y"])]
     cursor: bool,
 
-    /// 使用鼠标坐标时的延迟秒数（配合 --cursor 使用）
-    #[arg(long, short = 'd', default_value = "0")]
+    /// 使用 --cursor 时的延迟秒数
+    ///
+    /// 在获取鼠标位置之前等待指定的秒数，方便用户将鼠标移动到目标元素上。
+    /// 默认值为 0（不等待）。
+    ///
+    /// 示例:
+    ///   element-picker --cursor --delay 3    # 等待 3 秒
+    ///   element-picker -c -d 5               # 等待 5 秒（简写）
+    #[arg(long, short = 'd', default_value = "0", value_name = "SECONDS")]
     delay: u64,
 
     /// 输出格式
-    #[arg(long, short = 'f', value_enum, default_value = "json")]
+    ///
+    /// 可选值:
+    ///   - json:     结构化 JSON 格式（默认），适合程序解析和大模型处理
+    ///   - csv:      CSV 表格格式，可用 Excel 打开
+    ///   - text:     人类可读的树形缩进格式
+    ///   - selector: 直接输出可用的 selector 路径建议
+    ///
+    /// 示例:
+    ///   element-picker --x 100 --y 200 --format json
+    ///   element-picker --x 100 --y 200 -f csv
+    #[arg(long, short = 'f', value_enum, default_value = "json", value_name = "FORMAT")]
     format: OutputFormat,
 
     /// 只输出目标元素，不包含祖先链
+    ///
+    /// 默认情况下，输出会包含从根元素到目标元素的完整祖先链。
+    /// 启用此选项后，只输出最深层的目标元素信息。
+    ///
+    /// 示例:
+    ///   element-picker --x 100 --y 200 --target-only
+    ///   element-picker --x 100 --y 200 -t        # 简写
     #[arg(long, short = 't')]
     target_only: bool,
 
-    /// JSON 输出时是否压缩（不格式化）
+    /// JSON 输出时是否压缩（不使用格式化缩进）
+    ///
+    /// 默认情况下，JSON 输出会使用漂亮的格式化（带缩进和换行）。
+    /// 启用此选项后，输出紧凑的 JSON（单行），适合管道传输或节省空间。
+    ///
+    /// 示例:
+    ///   element-picker --x 100 --y 200 --compact
     #[arg(long)]
     compact: bool,
 
-    /// 启用智能 XPath 筛选，返回最多三个候选项及其最短唯一 XPath 路径
+    /// 启用智能 XPath 生成，返回评分最高的候选 XPath 列表
+    ///
+    /// 此选项会自动分析目标元素的属性，生成多个候选 XPath 表达式，
+    /// 并按唯一性、可读性、稳定性等维度进行评分排序。
+    ///
+    /// 生成的 XPath 会自动添加祖先窗口前缀（如 //Window[@Name='微信']//...），
+    /// 以限定搜索范围，提高后续查找的效率。
+    ///
+    /// 示例:
+    ///   element-picker --x 100 --y 200 --smart-xpath
+    ///   element-picker --cursor -s                    # 简写形式
+    ///
+    /// 输出包含:
+    ///   - XPath 表达式
+    ///   - 评分（基于唯一性、可读性、稳定性）
+    ///   - 验证状态（是否唯一、是否正确）
+    ///   - 目标元素的详细信息
     #[arg(long, short = 's')]
     smart_xpath: bool,
 
-    /// 使用指定的 XPath 查询元素的位置和大小（与 --x/--y/--cursor 互斥）
-    #[arg(long, conflicts_with_all = ["x", "y", "cursor"])]
+    /// 使用 XPath 表达式查询元素的位置和属性
+    ///
+    /// 通过 XPath 表达式查找 UI 元素，并输出其位置、尺寸等信息。
+    /// 与 --x/--y/--cursor 互斥。
+    ///
+    /// 支持的 XPath 语法:
+    ///   - 轴: // (descendant), / (child)
+    ///   - 属性: @Name, @AutomationId, @ClassName, @Placeholder, @PlaceholderText
+    ///   - 操作符: =, !=, contains(), starts-with(), ends-with()
+    ///
+    /// 示例:
+    ///   # 基本查询
+    ///   element-picker --xpath "//Button[@Name='确定']"
+    ///
+    ///   # 使用 Placeholder 属性
+    ///   element-picker --xpath "//Edit[@Placeholder='请输入用户名']"
+    ///
+    ///   # 带祖先窗口限定（推荐，效率更高）
+    ///   element-picker --xpath "//Window[@Name='微信']//Button[@Name='搜一搜']"
+    ///
+    ///   # 使用 contains 函数
+    ///   element-picker --xpath "//Button[contains(@Name, '搜索')]"
+    ///
+    ///   # 组合条件
+    ///   element-picker --xpath "//Edit[@Name='用户名' and @ClassName='TextBox']"
+    #[arg(long, value_name = "XPATH_EXPR", conflicts_with_all = ["x", "y", "cursor"])]
     xpath: Option<String>,
 }
 
 #[derive(ValueEnum, Clone, Debug)]
 enum OutputFormat {
-    /// JSON 格式（默认，适合大模型/程序解析）
+    /// JSON 格式（默认）- 结构化数据，适合程序解析和大模型处理
+    #[value(help = "JSON - 结构化数据，适合程序/大模型解析")]
     Json,
-    /// CSV 格式（表格查看）
+
+    /// CSV 表格格式 - 可用 Excel 或电子表格软件打开
+    #[value(help = "CSV - 表格格式，可用 Excel 打开")]
     Csv,
-    /// 简洁文本（人类阅读）
+
+    /// 简洁文本格式 - 人类可读的树形缩进结构
+    #[value(help = "文本 - 人类可读的树形结构")]
     Text,
-    /// Selector 建议（直接输出可用的 selector 路径）
+
+    /// Selector 建议格式 - 直接输出可用的 selector 路径
+    #[value(help = "Selector - 直接输出可用的选择器路径")]
     Selector,
 }
 
@@ -522,25 +672,45 @@ fn generate_candidate_xpaths(chain: &[AncestorNode]) -> Vec<String> {
     let target = &chain[chain.len() - 1];
     let mut candidates = Vec::new();
 
+    // 寻找合适的祖先窗口作为 XPath 前缀（Scope Restriction）
+    let ancestor_prefix = find_ancestor_prefix(chain);
+
     // 策略 1: 使用 Name + ControlType（最可读）⭐ 优先
+    // 如果有祖先前缀，则添加前缀以提高搜索效率
     if !target.name.is_empty() {
-        candidates.push(format!(
+        let base_xpath = format!(
             "//{}[@Name='{}']",
             target.control_type_name, target.name
-        ));
+        );
+        candidates.push(base_xpath.clone());
+        
+        // 如果找到祖先前缀，添加带限定的版本（优先级更高）
+        if let Some(prefix) = &ancestor_prefix {
+            candidates.push(format!("{}//{}", prefix, base_xpath));
+        }
     }
 
     // 策略 2: 使用 AutomationId（最稳定但可能不可读）
     if !target.automation_id.is_empty() {
-        candidates.push(format!("//*[@AutomationId='{}']", target.automation_id));
+        let base_xpath = format!("//*[@AutomationId='{}']", target.automation_id);
+        candidates.push(base_xpath.clone());
+        
+        if let Some(prefix) = &ancestor_prefix {
+            candidates.push(format!("{}//{}", prefix, base_xpath));
+        }
     }
 
     // 策略 3: Name + ClassName 组合（可读且稳定）
     if !target.name.is_empty() && !target.class_name.is_empty() {
-        candidates.push(format!(
+        let base_xpath = format!(
             "//{}[@Name='{}' and @ClassName='{}']",
             target.control_type_name, target.name, target.class_name
-        ));
+        );
+        candidates.push(base_xpath.clone());
+        
+        if let Some(prefix) = &ancestor_prefix {
+            candidates.push(format!("{}//{}", prefix, base_xpath));
+        }
     }
 
     // 策略 4: 简短的祖先路径（包含可读的 Name）
@@ -604,16 +774,66 @@ fn generate_candidate_xpaths(chain: &[AncestorNode]) -> Vec<String> {
 
     // 策略 6: 仅使用 ClassName（备选，可读性一般）
     if !target.class_name.is_empty() && candidates.len() < 5 {
-        candidates.push(format!(
+        let base_xpath = format!(
             "//{}[@ClassName='{}']",
             target.control_type_name, target.class_name
-        ));
+        );
+        candidates.push(base_xpath.clone());
+        
+        if let Some(prefix) = &ancestor_prefix {
+            candidates.push(format!("{}//{}", prefix, base_xpath));
+        }
     }
 
     // 去重并返回前几个候选
     candidates.dedup();
-    candidates.truncate(5);
+    candidates.truncate(8);  // 增加候选数量以容纳带前缀的版本
     candidates
+}
+
+/// 寻找合适的祖先窗口作为 XPath 前缀（Scope Restriction）
+/// 
+/// 从目标元素向上遍历祖先链，寻找具有唯一标识（Name 或 AutomationId）的
+/// Window 或 Pane 类型节点，将其作为 XPath 前缀以提高搜索效率。
+/// 
+/// 返回格式如: `//Window[@Name='微信']` 或 `//Pane[@AutomationId='MainWindow']`
+fn find_ancestor_prefix(chain: &[AncestorNode]) -> Option<String> {
+    if chain.len() < 2 {
+        return None;
+    }
+
+    // 从倒数第二个节点开始向上遍历（跳过目标元素本身）
+    // 寻找第一个具有 Name 或 AutomationId 的 Window/Pane 类型节点
+    for i in (0..chain.len() - 1).rev() {
+        let ancestor = &chain[i];
+        
+        // 优先考虑 Window 和 Pane 类型的容器节点
+        let is_container = ancestor.control_type_name == "Window" 
+            || ancestor.control_type_name == "Pane";
+        
+        if !is_container {
+            continue;
+        }
+        
+        // 检查是否有唯一的标识属性
+        if !ancestor.name.is_empty() && ancestor.name.len() <= 30 {
+            // 找到有 Name 的窗口/面板，用作前缀
+            return Some(format!(
+                "//{}[@Name='{}']",
+                ancestor.control_type_name, ancestor.name
+            ));
+        }
+        
+        if !ancestor.automation_id.is_empty() {
+            // 找到有 AutomationId 的窗口/面板，用作前缀
+            return Some(format!(
+                "//{}[@AutomationId='{}']",
+                ancestor.control_type_name, ancestor.automation_id
+            ));
+        }
+    }
+
+    None
 }
 
 /// 计算 XPath 的唯一性评分（基于稳定性和可读性）
@@ -1312,11 +1532,6 @@ fn generate_pdca_smart_xpath(
 // 完整的 XPath 引擎实现
 // ─────────────────────────────────────────────
 
-use windows::Win32::UI::Accessibility::{
-    UIA_NamePropertyId, UIA_AutomationIdPropertyId, 
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-};
-
 // 为解析器定义专用的 Result 类型
 type ParseResult<T> = std::result::Result<T, String>;
 
@@ -1458,7 +1673,7 @@ impl XPathParser {
         let mut axis = XPathAxis::Child;
         let mut node_type: Option<String> = None;
         let mut conditions = Vec::new();
-        let mut index: Option<i32>;
+        let index: Option<i32>;
         index = None;
         
         // 检查轴
@@ -1663,9 +1878,14 @@ fn check_condition(
             "Name" => element.CurrentName()?.to_string(),
             "AutomationId" => element.CurrentAutomationId()?.to_string(),
             "ClassName" => element.CurrentClassName()?.to_string(),
+            // 支持 @Placeholder 和 @PlaceholderText
+            // 注意：windows crate 0.62 不直接支持 UIA_PlaceholderTextPropertyId (30162)
+            // 这里使用 CurrentHelpText 作为替代方案（在很多 UI 框架中 HelpText 与 PlaceholderText 类似）
+            // 如果需要精确的 PlaceholderText 支持，请升级 windows crate 到最新版本
+            "Placeholder" | "PlaceholderText" => element.CurrentHelpText()?.to_string(),
             _ => return Ok(false),
         };
-        
+
         match condition.operator {
             XPathOperator::Equal => Ok(attr_value == condition.value),
             XPathOperator::NotEqual => Ok(attr_value != condition.value),
@@ -1755,6 +1975,10 @@ fn find_elements_recursive(
                 // 查找所有后代元素（深度优先）
                 let walker = automation.RawViewWalker()?;
                 
+                // 性能优化：限制最大搜索结果数和最大深度
+                const MAX_RESULTS: usize = 100;
+                const MAX_DEPTH: usize = 50;
+                
                 fn traverse_descendants(
                     automation: &IUIAutomation,
                     walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
@@ -1763,7 +1987,18 @@ fn find_elements_recursive(
                     steps: &[XPathStep],
                     current_step_idx: usize,
                     results: &mut Vec<IUIAutomationElement>,
+                    depth: usize,
                 ) -> Result<()> {
+                    // 性能优化：如果已经找到足够多的结果，提前退出
+                    if results.len() >= MAX_RESULTS {
+                        return Ok(());
+                    }
+                    
+                    // 性能优化：限制最大深度，避免过深的递归
+                    if depth > MAX_DEPTH {
+                        return Ok(());
+                    }
+                    
                     unsafe {
                         // 检查当前元素 - 使用错误处理而不是传播
                         let type_match = check_node_type(element, &step.node_type).unwrap_or(false);
@@ -1772,12 +2007,19 @@ fn find_elements_recursive(
                         if type_match && cond_match {
                             if current_step_idx == steps.len() - 1 {
                                 results.push(element.clone());
+                                // 性能优化：如果只需要第一个匹配项，可以在此处提前返回
+                                if results.len() >= MAX_RESULTS {
+                                    return Ok(());
+                                }
                             } else {
                                 // 递归查找后续步骤 - 忽略错误继续
-                                if let Ok(sub_results) = find_elements_recursive(
-                                    automation, element, steps, current_step_idx + 1
+                                if let Ok(sub_results) = find_elements_recursive_with_limit(
+                                    automation, element, steps, current_step_idx + 1, MAX_RESULTS - results.len()
                                 ) {
                                     results.extend(sub_results);
+                                    if results.len() >= MAX_RESULTS {
+                                        return Ok(());
+                                    }
                                 }
                             }
                         }
@@ -1788,8 +2030,13 @@ fn find_elements_recursive(
                                 // 忽略递归错误，继续遍历
                                 let _ = traverse_descendants(
                                     automation, walker, &child, step, steps, 
-                                    current_step_idx, results
+                                    current_step_idx, results, depth + 1
                                 );
+                                
+                                // 性能优化：检查是否已达到最大结果数
+                                if results.len() >= MAX_RESULTS {
+                                    break;
+                                }
                                 
                                 match walker.GetNextSiblingElement(&child) {
                                     Ok(next) => child = next,
@@ -1805,8 +2052,13 @@ fn find_elements_recursive(
                 loop {
                     traverse_descendants(
                         automation, &walker, &child, step, steps,
-                        current_step_idx, &mut results
+                        current_step_idx, &mut results, 0
                     )?;
+                    
+                    // 性能优化：检查是否已达到最大结果数
+                    if results.len() >= MAX_RESULTS {
+                        break;
+                    }
                     
                     match walker.GetNextSiblingElement(&child) {
                         Ok(next) => child = next,
@@ -1917,6 +2169,257 @@ fn find_elements_recursive(
     Ok(results)
 }
 
+/// 递归查找元素（带结果数限制，用于性能优化）
+fn find_elements_recursive_with_limit(
+    automation: &IUIAutomation,
+    context: &IUIAutomationElement,
+    steps: &[XPathStep],
+    current_step_idx: usize,
+    max_results: usize,
+) -> Result<Vec<IUIAutomationElement>> {
+    if current_step_idx >= steps.len() {
+        return Ok(vec![context.clone()]);
+    }
+    
+    let step = &steps[current_step_idx];
+    let mut results = Vec::new();
+    
+    unsafe {
+        match step.axis {
+            XPathAxis::Child => {
+                let walker = automation.RawViewWalker()?;
+                if let Ok(mut child) = walker.GetFirstChildElement(context) {
+                    loop {
+                        let type_match = check_node_type(&child, &step.node_type).unwrap_or(false);
+                        let cond_match = check_all_conditions(&child, &step.conditions).unwrap_or(false);
+                        
+                        if type_match && cond_match {
+                            if current_step_idx == steps.len() - 1 {
+                                results.push(child.clone());
+                                if results.len() >= max_results {
+                                    break;
+                                }
+                            } else {
+                                if let Ok(sub_results) = find_elements_recursive_with_limit(
+                                    automation, &child, steps, current_step_idx + 1,
+                                    max_results - results.len()
+                                ) {
+                                    results.extend(sub_results);
+                                    if results.len() >= max_results {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        
+                        match walker.GetNextSiblingElement(&child) {
+                            Ok(next) => child = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            
+            XPathAxis::Descendant => {
+                let walker = automation.RawViewWalker()?;
+                const MAX_DEPTH: usize = 50;
+                
+                fn traverse_with_limit(
+                    automation: &IUIAutomation,
+                    walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+                    element: &IUIAutomationElement,
+                    step: &XPathStep,
+                    steps: &[XPathStep],
+                    current_step_idx: usize,
+                    results: &mut Vec<IUIAutomationElement>,
+                    max_results: usize,
+                    depth: usize,
+                ) -> Result<()> {
+                    if results.len() >= max_results || depth > MAX_DEPTH {
+                        return Ok(());
+                    }
+                    
+                    unsafe {
+                        let type_match = check_node_type(element, &step.node_type).unwrap_or(false);
+                        let cond_match = check_all_conditions(element, &step.conditions).unwrap_or(false);
+                        
+                        if type_match && cond_match {
+                            if current_step_idx == steps.len() - 1 {
+                                results.push(element.clone());
+                                if results.len() >= max_results {
+                                    return Ok(());
+                                }
+                            } else {
+                                if let Ok(sub_results) = find_elements_recursive_with_limit(
+                                    automation, element, steps, current_step_idx + 1,
+                                    max_results - results.len()
+                                ) {
+                                    results.extend(sub_results);
+                                    if results.len() >= max_results {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        
+                        if let Ok(mut child) = walker.GetFirstChildElement(element) {
+                            loop {
+                                let _ = traverse_with_limit(
+                                    automation, walker, &child, step, steps,
+                                    current_step_idx, results, max_results, depth + 1
+                                );
+                                
+                                if results.len() >= max_results {
+                                    break;
+                                }
+                                
+                                match walker.GetNextSiblingElement(&child) {
+                                    Ok(next) => child = next,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                
+                let mut child = walker.GetFirstChildElement(context)?;
+                loop {
+                    traverse_with_limit(
+                        automation, &walker, &child, step, steps,
+                        current_step_idx, &mut results, max_results, 0
+                    )?;
+                    
+                    if results.len() >= max_results {
+                        break;
+                    }
+                    
+                    match walker.GetNextSiblingElement(&child) {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+            
+            XPathAxis::Parent => {
+                let walker = automation.RawViewWalker()?;
+                if let Ok(parent) = walker.GetParentElement(context) {
+                    if check_node_type(&parent, &step.node_type)? 
+                        && check_all_conditions(&parent, &step.conditions)? {
+                        
+                        if current_step_idx == steps.len() - 1 {
+                            results.push(parent);
+                        } else {
+                            let sub_results = find_elements_recursive_with_limit(
+                                automation, &parent, steps, current_step_idx + 1, max_results
+                            )?;
+                            results.extend(sub_results);
+                        }
+                    }
+                }
+            }
+            
+            XPathAxis::Ancestor => {
+                let walker = automation.RawViewWalker()?;
+                let mut ancestor = walker.GetParentElement(context)?;
+                
+                loop {
+                    if check_node_type(&ancestor, &step.node_type)? 
+                        && check_all_conditions(&ancestor, &step.conditions)? {
+                        
+                        if current_step_idx == steps.len() - 1 {
+                            results.push(ancestor.clone());
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        } else {
+                            let sub_results = find_elements_recursive_with_limit(
+                                automation, &ancestor, steps, current_step_idx + 1,
+                                max_results - results.len()
+                            )?;
+                            results.extend(sub_results);
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        }
+                    }
+                    
+                    match walker.GetParentElement(&ancestor) {
+                        Ok(parent) => ancestor = parent,
+                        Err(_) => break,
+                    }
+                }
+            }
+            
+            XPathAxis::FollowingSibling => {
+                let walker = automation.RawViewWalker()?;
+                let mut sibling = walker.GetNextSiblingElement(context)?;
+                
+                loop {
+                    if check_node_type(&sibling, &step.node_type)? 
+                        && check_all_conditions(&sibling, &step.conditions)? {
+                        
+                        if current_step_idx == steps.len() - 1 {
+                            results.push(sibling.clone());
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        } else {
+                            let sub_results = find_elements_recursive_with_limit(
+                                automation, &sibling, steps, current_step_idx + 1,
+                                max_results - results.len()
+                            )?;
+                            results.extend(sub_results);
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        }
+                    }
+                    
+                    match walker.GetNextSiblingElement(&sibling) {
+                        Ok(next) => sibling = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+            
+            XPathAxis::PrecedingSibling => {
+                let walker = automation.RawViewWalker()?;
+                let mut sibling = walker.GetPreviousSiblingElement(context)?;
+                
+                loop {
+                    if check_node_type(&sibling, &step.node_type)? 
+                        && check_all_conditions(&sibling, &step.conditions)? {
+                        
+                        if current_step_idx == steps.len() - 1 {
+                            results.push(sibling.clone());
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        } else {
+                            let sub_results = find_elements_recursive_with_limit(
+                                automation, &sibling, steps, current_step_idx + 1,
+                                max_results - results.len()
+                            )?;
+                            results.extend(sub_results);
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        }
+                    }
+                    
+                    match walker.GetPreviousSiblingElement(&sibling) {
+                        Ok(prev) => sibling = prev,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+    
+    Ok(results)
+}
+
 /// 解析并执行 XPath 查询（返回单个元素）
 fn find_element_by_xpath(
     automation: &IUIAutomation,
@@ -1950,8 +2453,9 @@ fn find_elements_by_xpath(
         
         // 如果第一步是 descendant 或 child，从根开始搜索
         if parsed.steps[0].axis == XPathAxis::Descendant || parsed.steps[0].axis == XPathAxis::Child {
-            let results = find_elements_recursive(
-                automation, &root, &parsed.steps, 0
+            // 性能优化：使用带限制的版本，最多返回 100 个结果
+            let results = find_elements_recursive_with_limit(
+                automation, &root, &parsed.steps, 0, 100
             )?;
             
             return Ok(results);
