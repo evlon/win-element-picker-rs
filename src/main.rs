@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use windows::{
     core::Result,
     Win32::{
@@ -279,6 +280,85 @@ pub struct VerificationInfo {
     pub is_correct: bool,
     /// 找到的元素数量
     pub found_count: usize,
+}
+
+/// 单个 XPath 候选的验证性能数据
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct XpathValidationPerformance {
+    /// XPath 表达式
+    pub xpath: String,
+    /// 验证耗时（毫秒）
+    pub validation_time_ms: u128,
+    /// 是否唯一
+    pub is_unique: bool,
+    /// 是否正确
+    pub is_correct: bool,
+    /// 找到的元素数量
+    pub found_count: usize,
+    /// 评分
+    pub score: f64,
+    /// 策略类型
+    pub strategy: String,
+}
+
+/// 祖先链摘要信息（用于诊断）
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AncestorChainSummary {
+    /// 链的长度
+    pub length: usize,
+    /// 每层的简要信息
+    pub layers: Vec<LayerInfo>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct LayerInfo {
+    pub depth: i32,
+    pub control_type: String,
+    pub name: String,
+    pub automation_id: String,
+    pub has_name: bool,
+    pub has_automation_id: bool,
+}
+
+/// 完整的 PDCA 性能日志
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PdcPerformanceLog {
+    /// 总耗时（毫秒）
+    pub total_time_ms: u128,
+    /// Plan 阶段耗时
+    pub plan_time_ms: u128,
+    /// Do 阶段耗时（验证）
+    pub do_time_ms: u128,
+    /// Check 阶段耗时（评分）
+    pub check_time_ms: u128,
+    /// Act 阶段耗时（优化排序）
+    pub act_time_ms: u128,
+    /// 生成的候选数量
+    pub candidate_count: usize,
+    /// 最终通过的候选数量
+    pub passed_candidate_count: usize,
+    /// 根前缀信息
+    pub root_prefix: Option<String>,
+    /// 祖先链摘要
+    pub ancestor_chain_summary: Option<AncestorChainSummary>,
+    /// 每个候选的详细性能数据
+    pub candidates: Vec<XpathValidationPerformance>,
+    /// 诊断信息
+    pub diagnostics: DiagnosticsInfo,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DiagnosticsInfo {
+    /// 是否有可用的窗口前缀
+    pub has_window_prefix: bool,
+    /// 是否使用了桌面级别的节点作为前缀
+    pub used_desktop_prefix: bool,
+    /// 目标元素的属性可用性
+    pub target_has_name: bool,
+    pub target_has_automation_id: bool,
+    pub target_has_class_name: bool,
+    /// 建议
+    pub suggestions: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -606,7 +686,6 @@ fn run() -> Result<()> {
             }
             let mut p = POINT::default();
             GetCursorPos(&mut p)?;
-            eprintln!("鼠标位置: ({}, {})", p.x, p.y);
             (p.x, p.y)
         } else {
             match (cli.x, cli.y) {
@@ -625,7 +704,7 @@ fn run() -> Result<()> {
 
         // 如果启用了智能 XPath，输出候选列表
         if cli.smart_xpath {
-            // 使用 PDCA 智能 XPath 生成器
+            // 使用 PDCA 智能 XPath 生成器（临时禁用验证）
             let candidates = generate_pdca_smart_xpath(
                 &automation,
                 &element,
@@ -664,184 +743,434 @@ fn run() -> Result<()> {
 // ─────────────────────────────────────────────
 
 /// 为单个元素生成多个候选 XPath 路径，按优先级排序
+/// 
+/// **性能优化策略（零妥协）**：
+/// 1. 使用以 / 开头的绝对路径，避免全局搜索
+/// 2. 从根元素开始，逐层指定关键祖先节点
+/// 3. 保持目标元素定位准确性
 fn generate_candidate_xpaths(chain: &[AncestorNode]) -> Vec<String> {
     if chain.is_empty() {
         return vec![];
     }
 
     let target = &chain[chain.len() - 1];
+    
+    // 截断目标名称，避免 XPath 过长
+    let target_name_truncated = if target.name.len() > 50 {
+        target.name.chars().take(50).collect::<String>()
+    } else {
+        target.name.clone()
+    };
+    
     let mut candidates = Vec::new();
 
-    // 寻找合适的祖先窗口作为 XPath 前缀（Scope Restriction）
-    let ancestor_prefix = find_ancestor_prefix(chain);
-
-    // 策略 1: 使用 Name + ControlType（最可读）⭐ 优先
-    // 如果有祖先前缀，则添加前缀以提高搜索效率
-    if !target.name.is_empty() {
-        let base_xpath = format!(
-            "//{}[@Name='{}']",
-            target.control_type_name, target.name
-        );
-        candidates.push(base_xpath.clone());
-        
-        // 如果找到祖先前缀，添加带限定的版本（优先级更高）
-        if let Some(prefix) = &ancestor_prefix {
-            candidates.push(format!("{}//{}", prefix, base_xpath));
-        }
+    // 构建绝对路径：从第一个非桌面节点开始
+    // 策略 1: 简化绝对路径 - 只包含关键祖先节点 + 目标
+    let abs_path = build_simplified_absolute_path(chain, &target_name_truncated);
+    if let Some(xpath) = abs_path {
+        candidates.push(xpath);
     }
 
-    // 策略 2: 使用 AutomationId（最稳定但可能不可读）
-    if !target.automation_id.is_empty() {
-        let base_xpath = format!("//*[@AutomationId='{}']", target.automation_id);
-        candidates.push(base_xpath.clone());
-        
-        if let Some(prefix) = &ancestor_prefix {
-            candidates.push(format!("{}//{}", prefix, base_xpath));
-        }
+    // 策略 2: 完整绝对路径 - 包含所有有标识的祖先节点
+    let full_abs_path = build_full_absolute_path(chain, &target_name_truncated);
+    if let Some(xpath) = full_abs_path {
+        candidates.push(xpath);
     }
 
-    // 策略 3: Name + ClassName 组合（可读且稳定）
-    if !target.name.is_empty() && !target.class_name.is_empty() {
-        let base_xpath = format!(
-            "//{}[@Name='{}' and @ClassName='{}']",
-            target.control_type_name, target.name, target.class_name
-        );
-        candidates.push(base_xpath.clone());
-        
-        if let Some(prefix) = &ancestor_prefix {
-            candidates.push(format!("{}//{}", prefix, base_xpath));
-        }
+    // 策略 3: 使用后代轴的混合路径（当某些层级没有标识时）
+    let mixed_path = build_mixed_path(chain, &target_name_truncated);
+    if let Some(xpath) = mixed_path {
+        candidates.push(xpath);
     }
 
-    // 策略 4: 简短的祖先路径（包含可读的 Name）
-    for i in (0..chain.len()).rev() {
-        let ancestor = &chain[i];
-        // 只选择有 Name 的祖先节点，确保可读性
-        if !ancestor.name.is_empty() && ancestor.name.len() <= 20 {
-            let mut short_path = Vec::new();
-            
-            // 添加祖先节点（优先使用 Name）
-            for j in i..chain.len() {
-                let node = &chain[j];
-                if !node.name.is_empty() && node.name.len() <= 20 {
-                    short_path.push(format!("{}[@Name='{}']", node.control_type_name, node.name));
-                } else if !node.automation_id.is_empty() {
-                    short_path.push(format!("{}[@AutomationId='{}']", node.control_type_name, node.automation_id));
-                } else {
-                    // 避免使用索引，跳过这个祖先
-                    continue;
-                }
-            }
-            
-            if short_path.len() >= 2 && short_path.len() <= 4 {
-                candidates.push(format!("//{}", short_path.join("/")));
-            }
-            break;
-        }
-    }
-
-    // 策略 5: 使用完整祖先路径（带 Name 优先，保证可读性）
-    let mut full_path_parts = Vec::new();
-    let mut has_unreadable = false;
-    
-    for node in chain.iter().skip(1) {
-        // 跳过根节点（桌面）
-        if !node.name.is_empty() && node.name.len() <= 20 {
-            full_path_parts.push(format!("{}[@Name='{}']", node.control_type_name, node.name));
-        } else if !node.automation_id.is_empty() {
-            full_path_parts.push(format!("{}[@AutomationId='{}']", node.control_type_name, node.automation_id));
-        } else {
-            // 如果必须使用索引，标记为不太可读
-            has_unreadable = true;
-            full_path_parts.push(format!("{}[{}]", node.control_type_name, node.type_sibling_index + 1));
-        }
-    }
-    
-    // 添加目标元素（优先使用 Name）
-    if !target.name.is_empty() {
-        full_path_parts.push(format!("{}[@Name='{}']", target.control_type_name, target.name));
-    } else if !target.automation_id.is_empty() {
-        full_path_parts.push(format!("{}[@AutomationId='{}']", target.control_type_name, target.automation_id));
-    } else {
-        has_unreadable = true;
-        full_path_parts.push(format!("{}[{}]", target.control_type_name, target.type_sibling_index + 1));
-    }
-    
-    // 只在路径不太长且大部分可读时才添加
-    if !full_path_parts.is_empty() && full_path_parts.len() <= 5 && !has_unreadable {
-        candidates.push(format!("//{}", full_path_parts.join("/")));
-    }
-
-    // 策略 6: 仅使用 ClassName（备选，可读性一般）
-    if !target.class_name.is_empty() && candidates.len() < 5 {
-        let base_xpath = format!(
-            "//{}[@ClassName='{}']",
-            target.control_type_name, target.class_name
-        );
-        candidates.push(base_xpath.clone());
-        
-        if let Some(prefix) = &ancestor_prefix {
-            candidates.push(format!("{}//{}", prefix, base_xpath));
-        }
-    }
-
-    // 去重并返回前几个候选
+    // 去重并返回候选（最多 8 个）
     candidates.dedup();
-    candidates.truncate(8);  // 增加候选数量以容纳带前缀的版本
+    candidates.truncate(8);
     candidates
 }
 
-/// 寻找合适的祖先窗口作为 XPath 前缀（Scope Restriction）
-/// 
-/// 从目标元素向上遍历祖先链，寻找具有唯一标识（Name 或 AutomationId）的
-/// Window 或 Pane 类型节点，将其作为 XPath 前缀以提高搜索效率。
-/// 
-/// 返回格式如: `//Window[@Name='微信']` 或 `//Pane[@AutomationId='MainWindow']`
-fn find_ancestor_prefix(chain: &[AncestorNode]) -> Option<String> {
+/// 构建简化的绝对路径：根节点 + 目标
+fn build_simplified_absolute_path(chain: &[AncestorNode], target_name: &str) -> Option<String> {
     if chain.len() < 2 {
         return None;
     }
+    
+    // 找到第一个非桌面的有意义的节点作为起点
+    let start_node = find_meaningful_root_node(chain)?;
+    let start_idx = chain.iter().position(|n| n.depth == start_node.depth)?;
+    
+    let target = &chain[chain.len() - 1];
+    
+    // 构建目标部分
+    let target_part = build_node_selector(target, target_name)?;
+    
+    // 如果起始节点就是目标的直接父节点，使用简单路径
+    if start_idx == chain.len() - 2 {
+        return Some(format!("/{}{}", build_node_selector_simple(start_node), target_part));
+    }
+    
+    // 否则使用后代轴连接
+    Some(format!("/{}//{}", build_node_selector_simple(start_node), target_part))
+}
 
-    // 从倒数第二个节点开始向上遍历（跳过目标元素本身）
-    // 寻找第一个具有 Name 或 AutomationId 的 Window/Pane 类型节点
-    for i in (0..chain.len() - 1).rev() {
+/// 构建完整的绝对路径：包含所有有标识的中间节点
+fn build_full_absolute_path(chain: &[AncestorNode], target_name: &str) -> Option<String> {
+    if chain.len() < 2 {
+        return None;
+    }
+    
+    let start_node = find_meaningful_root_node(chain)?;
+    let start_idx = chain.iter().position(|n| n.depth == start_node.depth)?;
+    
+    let target = &chain[chain.len() - 1];
+    let target_part = build_node_selector(target, target_name)?;
+    
+    let mut path_parts = Vec::new();
+    path_parts.push(build_node_selector_simple(start_node));
+    
+    // 添加所有中间节点（不仅仅是有标识的）
+    // 对于没有明确标识的节点，使用类型+索引
+    for i in (start_idx + 1)..(chain.len() - 1) {
         let ancestor = &chain[i];
         
-        // 优先考虑 Window 和 Pane 类型的容器节点
-        let is_container = ancestor.control_type_name == "Window" 
-            || ancestor.control_type_name == "Pane";
-        
-        if !is_container {
+        // 跳过 Window 类型且没有标识的节点（避免与根前缀重复）
+        if ancestor.control_type_name == "Window" && ancestor.name.is_empty() && ancestor.automation_id.is_empty() {
             continue;
         }
         
-        // 检查是否有唯一的标识属性
-        if !ancestor.name.is_empty() && ancestor.name.len() <= 30 {
-            // 找到有 Name 的窗口/面板，用作前缀
-            return Some(format!(
-                "//{}[@Name='{}']",
-                ancestor.control_type_name, ancestor.name
-            ));
+        path_parts.push(build_node_selector_simple(ancestor));
+    }
+    
+    path_parts.push(target_part);
+    
+    let xpath = path_parts.join("/");
+    
+    // 确保路径不要太长（最多 8 层）
+    if path_parts.len() <= 8 {
+        Some(xpath)
+    } else {
+        None
+    }
+}
+
+/// 构建混合路径：结合绝对路径和后代轴
+fn build_mixed_path(chain: &[AncestorNode], target_name: &str) -> Option<String> {
+    if chain.len() < 3 {
+        return None;
+    }
+    
+    let start_node = find_meaningful_root_node(chain)?;
+    let target = &chain[chain.len() - 1];
+    let target_part = build_node_selector(target, target_name)?;
+    
+    // 找到倒数第二个有标识的祖先
+    for i in (1..chain.len() - 1).rev() {
+        let ancestor = &chain[i];
+        if !ancestor.automation_id.is_empty() || (!ancestor.name.is_empty() && ancestor.name.len() <= 25) {
+            let ancestor_part = build_node_selector_simple(ancestor);
+            return Some(format!("/{}//{}/{}", build_node_selector_simple(start_node), ancestor_part, target_part));
+        }
+    }
+    
+    None
+}
+
+/// 找到第一个有意义的根节点（排除桌面相关节点）
+fn find_meaningful_root_node(chain: &[AncestorNode]) -> Option<&AncestorNode> {
+    for node in chain.iter() {
+        let name_lower = node.name.to_lowercase();
+        
+        // 跳过桌面相关节点
+        if name_lower.contains("desktop") 
+            || name_lower.contains("桌面")
+            || name_lower.contains("program manager")
+            || node.name == "Desktop Window" {
+            continue;
         }
         
-        if !ancestor.automation_id.is_empty() {
-            // 找到有 AutomationId 的窗口/面板，用作前缀
-            return Some(format!(
-                "//{}[@AutomationId='{}']",
-                ancestor.control_type_name, ancestor.automation_id
-            ));
+        // 接受有 Name 或 AutomationId 的节点，或者是 Window 类型
+        if !node.name.is_empty() || !node.automation_id.is_empty() || node.control_type_name == "Window" {
+            return Some(node);
+        }
+    }
+    None
+}
+
+/// 构建节点选择器（带属性条件）
+fn build_node_selector(node: &AncestorNode, truncated_name: &str) -> Option<String> {
+    if !node.automation_id.is_empty() {
+        Some(format!("{}[@AutomationId='{}']", node.control_type_name, node.automation_id))
+    } else if !node.name.is_empty() {
+        let name_to_use = if node.name.len() > 60 {
+            truncated_name
+        } else {
+            &node.name
+        };
+        Some(format!("{}[@Name='{}']", node.control_type_name, name_to_use))
+    } else if !node.class_name.is_empty() {
+        Some(format!("{}[@ClassName='{}']", node.control_type_name, node.class_name))
+    } else {
+        None
+    }
+}
+
+/// 构建简单的节点选择器（用于路径中间部分）
+fn build_node_selector_simple(node: &AncestorNode) -> String {
+    if !node.automation_id.is_empty() {
+        format!("{}[@AutomationId='{}']", node.control_type_name, node.automation_id)
+    } else if !node.name.is_empty() {
+        let truncated = if node.name.len() > 60 {
+            node.name.chars().take(60).collect::<String>()
+        } else {
+            node.name.clone()
+        };
+        format!("{}[@Name='{}']", node.control_type_name, truncated)
+    } else if !node.class_name.is_empty() {
+        format!("{}[@ClassName='{}']", node.control_type_name, node.class_name)
+    } else {
+        node.control_type_name.clone()
+    }
+}
+
+/// 构建绝对路径前缀（根节点定位）
+/// 
+/// 从祖先链中提取顶层窗口信息，构建以 `//Window[@Name='...']` 或 
+/// `//Window[@AutomationId='...']` 开头的路径前缀，将搜索范围
+/// 从整个桌面限制在特定窗口内，显著提升性能。
+/// 
+/// 返回格式如: `//Window[@Name='微信']` 或 `//Window[@AutomationId='MainWindow']`
+fn build_absolute_root_prefix(chain: &[AncestorNode]) -> Option<String> {
+    if chain.is_empty() {
+        return None;
+    }
+
+    // 策略 1: 查找最顶层的有标识的 Window 节点（排除桌面相关窗口）
+    for node in chain.iter() {
+        if node.control_type_name == "Window" {
+            // 排除桌面相关的窗口
+            let name_lower = node.name.to_lowercase();
+            if name_lower.contains("program manager") 
+                || name_lower.contains("shell") 
+                || name_lower == "桌面"
+                || name_lower == "desktop" {
+                continue;
+            }
+            
+            // 优先使用 AutomationId
+            if !node.automation_id.is_empty() {
+                return Some(format!(
+                    "//{}[@AutomationId='{}']",
+                    node.control_type_name, node.automation_id
+                ));
+            }
+            // 使用截断后的 Name（最多 60 字符）
+            if !node.name.is_empty() {
+                let truncated_name = if node.name.len() > 60 {
+                    node.name.chars().take(60).collect::<String>()
+                } else {
+                    node.name.clone()
+                };
+                return Some(format!(
+                    "//{}[@Name='{}']",
+                    node.control_type_name, truncated_name
+                ));
+            }
+        }
+    }
+
+    // 策略 2: 查找有明确标识的非桌面 Pane（作为备选）
+    for node in chain.iter() {
+        if node.control_type_name == "Pane" {
+            // 排除桌面相关的 Pane
+            let name_lower = node.name.to_lowercase();
+            if name_lower.contains("desktop") 
+                || name_lower.contains("桌面")
+                || name_lower.contains("program manager")
+                || node.name == "Desktop Window" {
+                continue;
+            }
+            
+            if !node.automation_id.is_empty() {
+                return Some(format!(
+                    "//{}[@AutomationId='{}']",
+                    node.control_type_name, node.automation_id
+                ));
+            }
+            // 使用截断后的 Name（最多 60 字符）
+            if !node.name.is_empty() {
+                let truncated_name = if node.name.len() > 60 {
+                    node.name.chars().take(60).collect::<String>()
+                } else {
+                    node.name.clone()
+                };
+                return Some(format!(
+                    "//{}[@Name='{}']",
+                    node.control_type_name, truncated_name
+                ));
+            }
+        }
+    }
+    
+    // 策略 3: 如果以上都失败，尝试使用任何非桌面的 Window（即使没有标识）
+    for node in chain.iter() {
+        if node.control_type_name == "Window" {
+            let name_lower = node.name.to_lowercase();
+            if name_lower.contains("program manager") 
+                || name_lower.contains("shell") 
+                || name_lower == "桌面"
+                || name_lower == "desktop" {
+                continue;
+            }
+            // 使用 ClassName 作为最后手段
+            if !node.class_name.is_empty() {
+                return Some(format!(
+                    "//{}[@ClassName='{}']",
+                    node.control_type_name, node.class_name
+                ));
+            }
         }
     }
 
     None
 }
 
-/// 计算 XPath 的唯一性评分（基于稳定性和可读性）
+/// 构建从根窗口到目标元素的完整绝对路径
+/// 
+/// 遍历祖先链，对于中间层级（第 2~N-1 层）的祖先元素，
+/// 如果存在高唯一性且可读性好的属性，显式添加到 XPath 路径中。
+/// 优先级：AutomationId > Name > ClassName
+/// 
+/// 返回格式如: `/Window[@Name='MyApp']/Pane[@AutomationId='mainPane']/Button[@Name='Submit']`
+fn build_complete_absolute_path(chain: &[AncestorNode]) -> Option<String> {
+    if chain.len() < 2 {
+        return None;
+    }
+
+    let mut path_parts = Vec::new();
+    
+    // 第一部分：根窗口（必须）
+    let root_node = &chain[0];
+    if root_node.control_type_name == "Window" {
+        if !root_node.automation_id.is_empty() {
+            path_parts.push(format!(
+                "/{}[@AutomationId='{}']",
+                root_node.control_type_name, root_node.automation_id
+            ));
+        } else if !root_node.name.is_empty() && root_node.name.len() <= 40 {
+            path_parts.push(format!(
+                "/{}[@Name='{}']",
+                root_node.control_type_name, root_node.name
+            ));
+        } else {
+            // 根窗口没有可用标识，无法构建有效绝对路径
+            return None;
+        }
+    } else {
+        // 根节点不是 Window，尝试查找最近的 Window 祖先
+        let mut found_window = false;
+        for node in chain.iter() {
+            if node.control_type_name == "Window" {
+                if !node.automation_id.is_empty() {
+                    path_parts.push(format!(
+                        "/{}[@AutomationId='{}']",
+                        node.control_type_name, node.automation_id
+                    ));
+                } else if !node.name.is_empty() && node.name.len() <= 40 {
+                    path_parts.push(format!(
+                        "/{}[@Name='{}']",
+                        node.control_type_name, node.name
+                    ));
+                }
+                found_window = true;
+                break;
+            }
+        }
+        if !found_window {
+            return None;
+        }
+    }
+    
+    // 中间层级：选择性地添加具有高唯一性的祖先节点
+    // 跳过根节点（已处理）和目标节点（最后单独处理）
+    for i in 1..chain.len() - 1 {
+        let ancestor = &chain[i];
+        
+        // 只添加具有明确标识的中间节点，避免路径过长
+        // 优先选择：有 AutomationId 的节点 > 有短 Name 的节点
+        let should_include = if !ancestor.automation_id.is_empty() {
+            // 有 AutomationId，稳定性最高，必须包含
+            true
+        } else if !ancestor.name.is_empty() && ancestor.name.len() <= 20 {
+            // 有较短的 Name，可读性好，可以包含
+            // 但要控制路径总长度，避免过深
+            path_parts.len() < 4  // 最多保留 4 层中间节点
+        } else {
+            false
+        };
+        
+        if should_include {
+            if !ancestor.automation_id.is_empty() {
+                path_parts.push(format!(
+                    "/{}[@AutomationId='{}']",
+                    ancestor.control_type_name, ancestor.automation_id
+                ));
+            } else if !ancestor.name.is_empty() {
+                path_parts.push(format!(
+                    "/{}[@Name='{}']",
+                    ancestor.control_type_name, ancestor.name
+                ));
+            }
+        }
+    }
+    
+    // 最后一部分：目标元素（使用最稳定的属性）
+    let target = &chain[chain.len() - 1];
+    if !target.automation_id.is_empty() {
+        path_parts.push(format!(
+            "/{}[@AutomationId='{}']",
+            target.control_type_name, target.automation_id
+        ));
+    } else if !target.name.is_empty() {
+        path_parts.push(format!(
+            "/{}[@Name='{}']",
+            target.control_type_name, target.name
+        ));
+    } else if !target.class_name.is_empty() {
+        path_parts.push(format!(
+            "/{}[@ClassName='{}']",
+            target.control_type_name, target.class_name
+        ));
+    } else {
+        // 目标元素没有任何可用属性，无法构建完整路径
+        return None;
+    }
+    
+    if path_parts.len() < 2 {
+        return None;
+    }
+    
+    Some(path_parts.join(""))
+}
+
+/// 计算 XPath 的唯一性评分（基于稳定性、可读性和性能）
 fn calculate_uniqueness_score(xpath: &str, element: &AncestorNode) -> f64 {
     let mut score = 0.0;
     
+    // ========== 性能优化：窗口限定奖励（最高优先级）==========
+    // 所有 XPath 都应该以 //Window 或 //Pane 开头
+    if xpath.starts_with("//Window[@") || xpath.starts_with("//Pane[@") {
+        score += 5.0;  // 奖励窗口限定
+    }
+    
+    // 检查是否使用了窗口限定
+    if xpath.contains("Window[@") {
+        score += 3.0;
+    } else if xpath.contains("Pane[@") {
+        score += 2.0;
+    }
+    
     // ========== 稳定性评分 ==========
-    if xpath.contains("AutomationId") && !element.automation_id.is_empty() {
+    if xpath.contains("@AutomationId") && !element.automation_id.is_empty() {
         score += 2.5; // AutomationId 最稳定
     }
     if xpath.contains("@Name") && !element.name.is_empty() {
@@ -850,58 +1179,78 @@ fn calculate_uniqueness_score(xpath: &str, element: &AncestorNode) -> f64 {
     if xpath.contains("@ClassName") && !element.class_name.is_empty() {
         score += 1.0; // ClassName 一般稳定
     }
-    if xpath.contains("[") && xpath.contains("]") && !xpath.contains("@Name") && !xpath.contains("@AutomationId") {
-        // 使用了纯索引，稳定性较低且不可读
-        score -= 0.5;
+    
+    // 惩罚纯索引定位（不稳定且不可读）
+    if xpath.contains("[") && xpath.contains("]") 
+        && !xpath.contains("@Name") 
+        && !xpath.contains("@AutomationId") {
+        score -= 3.0;  // 加大惩罚力度
     }
     
-    // ========== 可读性评分（新增）==========
+    // ========== 可读性评分 ==========
     
     // 1. Name 属性可读性最高
     if xpath.contains("@Name=") && !element.name.is_empty() {
         let name_len = element.name.len();
         if name_len <= 10 {
-            score += 2.0; // 短名称，非常易读
+            score += 2.0;
         } else if name_len <= 20 {
-            score += 1.5; // 中等长度，可读
+            score += 1.5;
         } else if name_len <= 30 {
-            score += 1.0; // 较长，勉强可读
+            score += 1.0;
         } else {
-            score += 0.5; // 太长，不易读
+            score += 0.5;
         }
     }
     
     // 2. 避免使用索引（不可读）
     if !xpath.contains("[") || xpath.contains("@Name") || xpath.contains("@AutomationId") {
-        score += 1.5; // 没有使用纯索引，可读性好
+        score += 1.5;
     }
     
-    // 3. 路径简洁性
+    // 3. 路径简洁性（绝对路径可以更长一些）
     let path_length = xpath.len();
-    if path_length < 40 {
-        score += 1.5; // 很短，易于阅读和记忆
-    } else if path_length < 60 {
-        score += 1.0; // 适中
-    } else if path_length < 80 {
-        score += 0.5; // 有点长
+    if xpath.starts_with("/") && !xpath.starts_with("//") {
+        // 绝对路径允许稍长一些
+        if path_length < 60 {
+            score += 2.5;
+        } else if path_length < 80 {
+            score += 2.0;
+        } else if path_length < 100 {
+            score += 1.5;
+        } else {
+            score += 1.0;
+        }
     } else {
-        score -= 0.5; // 太长，不易读
+        // 相对路径（// 开头）已经受到 -20 分惩罚，这里不再额外评分
+        score -= 2.0;  // 进一步惩罚
     }
     
     // 4. 组合属性的可读性
     if xpath.contains("and @") {
-        // 多条件组合，虽然精确但稍复杂
         score += 0.5;
     }
     
-    // 5. 全局搜索（//）比完整路径更易读
-    if xpath.starts_with("//") && !xpath.contains('/') {
-        score += 1.0; // 简单的全局搜索，非常易读
-    } else if xpath.matches('/').count() <= 3 {
-        score += 0.5; // 路径层级少，较易读
+    // 5. 避免过深的后代轴（//...//...//）
+    let descendant_count = xpath.matches("//").count();
+    if descendant_count == 0 {
+        score += 2.0;  // 没有使用后代轴，性能最优
+    } else if descendant_count == 1 {
+        score += 0.5;  // 一个后代轴，可接受（在窗口限定下）
+    } else {
+        score -= (descendant_count as f64) * 2.0;  // 多个后代轴，严厉惩罚
     }
     
-    score
+    // 6. 中间层级明确标识奖励
+    let explicit_nodes = xpath.matches("/").count();
+    if explicit_nodes >= 3 {
+        score += 2.0;  // 多层明确路径，定位更精确
+    } else if explicit_nodes >= 2 {
+        score += 1.0;
+    }
+    
+    // 7. 最终分数不低于 0
+    score.max(0.0)
 }
 
 /// 生成智能 XPath 候选列表（最多 3 个）
@@ -1104,7 +1453,7 @@ fn pdc_plan_generate_candidates(
     candidates
 }
 
-/// 生成曲线救国策略
+/// 生成曲线救国策略（性能优化版：强制使用绝对路径）
 fn generate_indirect_strategies(
     automation: &IUIAutomation,
     target: &IUIAutomationElement,
@@ -1112,6 +1461,15 @@ fn generate_indirect_strategies(
 ) -> Vec<SmartXpathCandidate> {
     let mut strategies = Vec::new();
     let target_node = &chain[chain.len() - 1];
+    
+    // 获取根窗口前缀
+    let root_prefix = build_absolute_root_prefix(chain);
+    
+    // 如果无法构建根前缀，直接返回空列表
+    if root_prefix.is_none() {
+        return strategies;
+    }
+    let prefix = root_prefix.unwrap();
     
     unsafe {
         if let Ok(walker) = automation.RawViewWalker() {
@@ -1123,8 +1481,8 @@ fn generate_indirect_strategies(
                         if let Ok(sib_type) = prev_sibling.CurrentControlType() {
                             let sib_type_name = control_type_name(sib_type);
                             let xpath = format!(
-                                "//{}[@Name='{}']/preceding-sibling::{}[@Name='{}']",
-                                sib_type_name, sib_name_str,
+                                "{}//{}[@Name='{}']/preceding-sibling::{}[@Name='{}']",
+                                prefix, sib_type_name, sib_name_str,
                                 target_node.control_type_name, target_node.name
                             );
                             strategies.push(SmartXpathCandidate {
@@ -1149,8 +1507,8 @@ fn generate_indirect_strategies(
                         if let Ok(sib_type) = next_sibling.CurrentControlType() {
                             let sib_type_name = control_type_name(sib_type);
                             let xpath = format!(
-                                "//{}[@Name='{}']/following-sibling::{}[@Name='{}']",
-                                sib_type_name, sib_name_str,
+                                "{}//{}[@Name='{}']/following-sibling::{}[@Name='{}']",
+                                prefix, sib_type_name, sib_name_str,
                                 target_node.control_type_name, target_node.name
                             );
                             strategies.push(SmartXpathCandidate {
@@ -1175,8 +1533,8 @@ fn generate_indirect_strategies(
                         if let Ok(parent_type) = parent.CurrentControlType() {
                             let parent_type_name = control_type_name(parent_type);
                             let xpath = format!(
-                                "//{}[@Name='{}']/{}[@Name='{}']",
-                                parent_type_name, parent_name_str,
+                                "{}//{}[@Name='{}']/{}[@Name='{}']",
+                                prefix, parent_type_name, parent_name_str,
                                 target_node.control_type_name, target_node.name
                             );
                             strategies.push(SmartXpathCandidate {
@@ -1194,15 +1552,19 @@ fn generate_indirect_strategies(
             }
             
             // 策略 D: ancestor-descendant
-            for i in (0..chain.len() - 1).rev() {
+            for i in (1..chain.len() - 1).rev() {  // 从 1 开始，跳过根节点
                 let ancestor = &chain[i];
+                
+                // 跳过 Window 类型（避免与 prefix 重复）
+                if ancestor.control_type_name == "Window" {
+                    continue;
+                }
+                
                 if !ancestor.name.is_empty() && ancestor.name.len() <= 20 {
                     let xpath = format!(
-                        "//{}[@Name='{}']//{}[@Name='{}']",
-                        ancestor.control_type_name,
-                        ancestor.name,
-                        target_node.control_type_name,
-                        target_node.name
+                        "{}//{}[@Name='{}']//{}[@Name='{}']",
+                        prefix, ancestor.control_type_name, ancestor.name,
+                        target_node.control_type_name, target_node.name
                     );
                     strategies.push(SmartXpathCandidate {
                         element: target_node.clone(),
@@ -1397,6 +1759,55 @@ fn calculate_stability_score(candidate: &SmartXpathCandidate, _chain: &[Ancestor
     score
 }
 
+/// 计算性能评分 - 基于 XPath 结构预估性能
+/// 
+/// 核心原则：
+/// 1. Child 轴 (/) 比 Descendant 轴 (//) 快得多
+/// 2. 路径越精确（层级越多），搜索范围越小，性能越好
+/// 3. 避免在根级别使用 //
+fn calculate_performance_score(xpath: &str) -> f64 {
+    let mut score = 0.0;
+    
+    // 检查是否以 / 开头（真正的绝对路径）
+    if xpath.starts_with("/") && !xpath.starts_with("//") {
+        score += 5.0;  // 绝对路径基础分
+    } else {
+        score -= 5.0;  // 相对路径或全局搜索惩罚
+    }
+    
+    // 统计 Descendant 轴 (//) 的数量 - 越少越好
+    let descendant_count = xpath.matches("//").count();
+    if descendant_count == 0 {
+        score += 10.0;  // 没有 //，纯绝对路径，性能最优
+    } else if descendant_count == 1 {
+        // 有一个 //，检查位置
+        if xpath.starts_with("//") {
+            score -= 15.0;  // 以 // 开头，全局搜索，性能最差
+        } else {
+            score -= 5.0;   // 中间的 //，局部搜索，可接受
+        }
+    } else {
+        score -= (descendant_count as f64) * 10.0;  // 多个 //，严重惩罚
+    }
+    
+    // 奖励多层级精确路径（用 / 分隔的段数）
+    let child_segments = xpath.split('/').filter(|s| !s.is_empty()).count();
+    if child_segments >= 4 {
+        score += 8.0;  // 4 层以上精确路径，搜索范围很小
+    } else if child_segments >= 3 {
+        score += 5.0;  // 3 层精确路径
+    } else if child_segments >= 2 {
+        score += 2.0;  // 2 层
+    }
+    
+    // 如果同时有 AutomationId 和精确路径，性能会更好（匹配更快）
+    if xpath.contains("@AutomationId") && !xpath.starts_with("//") {
+        score += 3.0;
+    }
+    
+    score
+}
+
 /// Check 阶段：计算综合评分
 fn pdc_check_score(
     candidates: &mut Vec<SmartXpathCandidate>,
@@ -1404,30 +1815,29 @@ fn pdc_check_score(
     config: &PdcConfig,
 ) {
     for candidate in candidates.iter_mut() {
-        // 只评分通过验证的候选
+        // 如果启用了验证，检查验证结果
         if let Some(ref v) = candidate.verification {
             if !v.is_unique || !v.is_correct {
                 candidate.uniqueness_score = 0.0;
                 continue;
             }
-        } else {
-            candidate.uniqueness_score = 0.0;
-            continue;
         }
         
         // 计算各维度评分
         let readability = calculate_path_readability(&candidate.xpath, chain);
         let brevity = calculate_brevity_score(&candidate.xpath);
         let stability = calculate_stability_score(candidate, chain);
+        let performance = calculate_performance_score(&candidate.xpath);
         
         // 基础分：验证通过
         let base_score = 10.0;
         
-        // 加权综合评分
+        // 加权综合评分 - 性能权重最高！
         let comprehensive = base_score 
-            + readability * 1.5 
-            + brevity * 1.0 
-            + stability * 1.5;
+            + readability * 1.0 
+            + brevity * 0.5 
+            + stability * 1.0
+            + performance * 2.0;  // 性能权重 x2，最重要
         
         // 策略奖励
         let strategy_bonus = match candidate.strategy.as_str() {
@@ -1440,9 +1850,14 @@ fn pdc_check_score(
         
         candidate.uniqueness_score = comprehensive + strategy_bonus;
         
-        // 应用配置过滤
+        eprintln!("[SCORE] XPath: {}", candidate.xpath.chars().take(50).collect::<String>());
+        eprintln!("[SCORE]   readability={:.1}, brevity={:.1}, stability={:.1}, performance={:.1}", 
+            readability, brevity, stability, performance);
+        eprintln!("[SCORE]   total={:.1}", candidate.uniqueness_score);
+        
+        // 应用配置过滤：低于最低分的候选标记为不合格
         if candidate.uniqueness_score < config.min_score {
-            candidate.uniqueness_score = 0.0;  // 标记为不合格
+            candidate.uniqueness_score = 0.0;
         }
     }
 }
@@ -1485,7 +1900,7 @@ fn pdc_act_optimize(
     candidates
 }
 
-/// 完整的 PDCA 智能 XPath 生成流程
+/// 完整的 PDCA 智能 XPath 生成流程（带性能日志）
 fn generate_pdca_smart_xpath(
     automation: &IUIAutomation,
     target_element: &IUIAutomationElement,
@@ -1495,6 +1910,8 @@ fn generate_pdca_smart_xpath(
     allow_indirect: bool,
     allow_index: bool,
 ) -> Vec<SmartXpathCandidate> {
+    let total_start = Instant::now();
+    
     // 创建配置
     let mut config = PdcConfig::from_level(pdca_level);
     if !allow_index {
@@ -1504,28 +1921,193 @@ fn generate_pdca_smart_xpath(
         config.allow_indirect = false;
     }
     
-    // Plan: 生成候选
+    eprintln!("🔄 开始 PDCA 智能 XPath 生成...");
+    
+    // ========== Plan: 生成候选 ==========
+    let plan_start = Instant::now();
     let mut candidates = pdc_plan_generate_candidates(
         chain,
         automation,
         target_element,
         &config,
     );
+    let plan_time = plan_start.elapsed().as_millis();
+    
+    eprintln!("  📋 Plan 阶段完成: {}ms, 生成 {} 个候选", plan_time, candidates.len());
     
     if candidates.is_empty() {
+        eprintln!("  ⚠️  未生成任何候选 XPath");
         return vec![];
     }
     
-    // Do: 验证
-    pdc_do_verify(automation, &mut candidates, target_element);
+    // ========== Do: 验证每个候选 ==========
+    let do_start = Instant::now();
+    eprintln!("  🔍 Do 阶段: 开始验证 {} 个候选 XPath...", candidates.len());
     
-    // Check: 评分
+    let mut validation_results = Vec::new();
+    for (i, candidate) in candidates.iter_mut().enumerate() {
+        let validate_start = Instant::now();
+        
+        // 执行验证
+        let verification = verify_xpath_uniqueness(
+            automation,
+            &candidate.xpath,
+            target_element,
+        );
+        let validate_time = validate_start.elapsed().as_millis();
+        
+        candidate.verification = Some(verification.clone());
+        
+        // 记录验证结果
+        validation_results.push(XpathValidationPerformance {
+            xpath: candidate.xpath.clone(),
+            validation_time_ms: validate_time,
+            is_unique: verification.is_unique,
+            is_correct: verification.is_correct,
+            found_count: verification.found_count,
+            score: 0.0,  // 评分在 Check 阶段计算
+            strategy: candidate.strategy.clone(),
+        });
+        
+        // 实时输出验证状态
+        let status_icon = if verification.is_unique && verification.is_correct {
+            "✅"
+        } else if verification.found_count == 0 {
+            "❌"
+        } else {
+            "⚠️ "
+        };
+        eprintln!("    {} 候选 {}: {} ({}ms, 找到 {} 个元素)", 
+            status_icon, i + 1, 
+            candidate.xpath.chars().take(50).collect::<String>(),
+            validate_time,
+            verification.found_count
+        );
+    }
+    
+    let do_time = do_start.elapsed().as_millis();
+    eprintln!("  ✅ Do 阶段完成: {}ms", do_time);
+    
+    // ========== Check: 评分 ==========
+    let check_start = Instant::now();
+    eprintln!("  📊 Check 阶段: 计算综合评分...");
+    
     pdc_check_score(&mut candidates, chain, &config);
     
-    // Act: 优化
+    // 更新验证结果中的评分和策略
+    for (i, candidate) in candidates.iter().enumerate() {
+        if i < validation_results.len() {
+            validation_results[i].score = candidate.uniqueness_score;
+            validation_results[i].strategy = candidate.strategy.clone();
+        }
+    }
+    
+    let check_time = check_start.elapsed().as_millis();
+    eprintln!("  ✅ Check 阶段完成: {}ms", check_time);
+    
+    // ========== Act: 优化和排序 ==========
+    let act_start = Instant::now();
+    eprintln!("  🎯 Act 阶段: 过滤和排序...");
+    
+    let initial_candidate_count = candidates.len();  // 保存候选数量
     let result = pdc_act_optimize(candidates, max_candidates, &config);
     
+    let act_time = act_start.elapsed().as_millis();
+    let total_time = total_start.elapsed().as_millis();
+    
+    eprintln!("  ✅ Act 阶段完成: {}ms", act_time);
+    eprintln!("🎉 PDCA 完成: 总耗时 {}ms, 最终 {} 个候选\n", total_time, result.len());
+    
+    // ========== 输出 JSON 格式的性能日志 ==========
+    let perf_log = PdcPerformanceLog {
+        total_time_ms: total_time,
+        plan_time_ms: plan_time,
+        do_time_ms: do_time,
+        check_time_ms: check_time,
+        act_time_ms: act_time,
+        candidate_count: initial_candidate_count,
+        passed_candidate_count: result.len(),
+        candidates: validation_results,
+        root_prefix: build_absolute_root_prefix(chain),
+        ancestor_chain_summary: Some(build_ancestor_chain_summary(chain)),
+        diagnostics: build_diagnostics_info(chain),
+    };
+    
+    // 输出性能日志到 stderr（不干扰正常输出）
+    let perf_json = serde_json::to_string_pretty(&perf_log).unwrap_or_default();
+    eprintln!("\n📈 === PDCA 性能日志 (JSON) ===");
+    eprintln!("{}", perf_json);
+    eprintln!("=== 性能日志结束 ===\n");
+    
     result
+}
+
+/// 构建祖先链摘要
+fn build_ancestor_chain_summary(chain: &[AncestorNode]) -> AncestorChainSummary {
+    let layers = chain.iter().map(|node| LayerInfo {
+        depth: node.depth,
+        control_type: node.control_type_name.clone(),
+        name: node.name.clone(),
+        automation_id: node.automation_id.clone(),
+        has_name: !node.name.is_empty(),
+        has_automation_id: !node.automation_id.is_empty(),
+    }).collect();
+    
+    AncestorChainSummary {
+        length: chain.len(),
+        layers,
+    }
+}
+
+/// 构建诊断信息
+fn build_diagnostics_info(chain: &[AncestorNode]) -> DiagnosticsInfo {
+    let target = chain.last();
+    let root_prefix = build_absolute_root_prefix(chain);
+    
+    let has_window_prefix = root_prefix.as_ref()
+        .map(|p| p.starts_with("//Window"))
+        .unwrap_or(false);
+    
+    let used_desktop_prefix = root_prefix.as_ref()
+        .map(|p| {
+            p.contains("桌面") || p.contains("Desktop") || p.contains("Program Manager")
+        })
+        .unwrap_or(false);
+    
+    let mut suggestions = Vec::new();
+    
+    if !has_window_prefix {
+        suggestions.push("未找到应用窗口级别的 Window 节点，XPath 搜索范围可能是全局的，性能会很差".to_string());
+    }
+    
+    if used_desktop_prefix {
+        suggestions.push("使用了桌面级别的节点作为前缀，这会导致全局搜索，建议指定具体的应用窗口".to_string());
+    }
+    
+    if let Some(target) = target {
+        if target.name.is_empty() && target.automation_id.is_empty() {
+            suggestions.push("目标元素既没有 Name 也没有 AutomationId，很难生成稳定的 XPath".to_string());
+        } else if target.name.is_empty() {
+            suggestions.push("目标元素没有 Name，建议使用 AutomationId 进行定位".to_string());
+        }
+        
+        if target.automation_id.is_empty() {
+            suggestions.push("目标元素没有 AutomationId，Name 属性可能会随语言/状态变化".to_string());
+        }
+    }
+    
+    if chain.len() > 15 {
+        suggestions.push(format!("祖先链很深（{} 层），可能导致 XPath 过长", chain.len()));
+    }
+    
+    DiagnosticsInfo {
+        has_window_prefix,
+        used_desktop_prefix,
+        target_has_name: target.map(|t| !t.name.is_empty()).unwrap_or(false),
+        target_has_automation_id: target.map(|t| !t.automation_id.is_empty()).unwrap_or(false),
+        target_has_class_name: target.map(|t| !t.class_name.is_empty()).unwrap_or(false),
+        suggestions,
+    }
 }
 
 // ─────────────────────────────────────────────
@@ -2443,6 +3025,13 @@ fn find_elements_by_xpath(
         )
     })?;
     
+    eprintln!("[DEBUG] Parsing XPath: {}", xpath);
+    eprintln!("[DEBUG] Total steps: {}", parsed.steps.len());
+    for (i, step) in parsed.steps.iter().enumerate() {
+        eprintln!("[DEBUG]   Step {}: axis={:?}, node_type={:?}, conditions={}", 
+            i, step.axis, step.node_type, step.conditions.len());
+    }
+    
     if parsed.steps.is_empty() {
         return Ok(vec![]);
     }
@@ -2451,7 +3040,17 @@ fn find_elements_by_xpath(
         // 获取根元素
         let root = automation.GetRootElement()?;
         
-        // 如果第一步是 descendant 或 child，从根开始搜索
+        // 检查是否是真正的绝对路径（以 / 开头且第一步是 Child 轴）
+        // 真正的绝对路径应该像: /Pane[@Name='...']/Group/TabItem
+        // 而不是: //Pane[@Name='...']//TabItem （这仍然是全局搜索）
+        let is_absolute_path = !xpath.starts_with("//") && xpath.starts_with("/");
+        
+        if is_absolute_path && parsed.steps[0].axis == XPathAxis::Child {
+            // 使用真正的绝对路径查询 - 逐层精确匹配，不递归遍历
+            return find_elements_by_absolute_path(automation, &root, &parsed.steps, 0);
+        }
+        
+        // 对于 // 开头的 XPath 或其他情况，使用递归搜索
         if parsed.steps[0].axis == XPathAxis::Descendant || parsed.steps[0].axis == XPathAxis::Child {
             // 性能优化：使用带限制的版本，最多返回 100 个结果
             let results = find_elements_recursive_with_limit(
@@ -2464,6 +3063,267 @@ fn find_elements_by_xpath(
         // 对于其他轴，需要特殊处理
         Ok(vec![])
     }
+}
+
+/// 真正的绝对路径查询 - 逐层精确匹配子元素，不递归遍历后代
+/// 
+/// 这是性能优化的关键：对于 /A/B/C 这样的路径，我们只：
+/// 1. 在根元素的直接子元素中查找 A
+/// 2. 在 A 的直接子元素中查找 B  
+/// 3. 在 B 的直接子元素中查找 C
+/// 
+/// 而不是遍历根元素的所有后代来找 A
+fn find_elements_by_absolute_path(
+    automation: &IUIAutomation,
+    context: &IUIAutomationElement,
+    steps: &[XPathStep],
+    current_step_idx: usize,
+) -> Result<Vec<IUIAutomationElement>> {
+    if current_step_idx >= steps.len() {
+        return Ok(vec![context.clone()]);
+    }
+    
+    // 添加最大深度限制以防止无限递归
+    const MAX_DEPTH: usize = 50;
+    if current_step_idx > MAX_DEPTH {
+        eprintln!("[WARN] Maximum depth exceeded at step {}", current_step_idx);
+        return Ok(vec![]);
+    }
+    
+    let step = &steps[current_step_idx];
+    let mut results = Vec::new();
+    
+    eprintln!("[PERF] Step {} (TOTAL STEPS={}): axis={:?}, node_type={:?}, conditions={}", 
+        current_step_idx, steps.len(), step.axis, step.node_type, step.conditions.len());
+    
+    // 绝对路径只支持 Child 轴和 Descendant 轴（用于 // 部分）
+    unsafe {
+        match step.axis {
+            XPathAxis::Child => {
+                let step_start = std::time::Instant::now();
+                // 只在直接子元素中查找，不递归
+                let walker = automation.RawViewWalker()?;
+                let mut child_count = 0;
+                if let Ok(mut child) = walker.GetFirstChildElement(context) {
+                    loop {
+                        child_count += 1;
+                        
+                        // 防止单个层级扫描过多元素
+                        if child_count > 1000 {
+                            eprintln!("[WARN] Too many children scanned at step {}, breaking", current_step_idx);
+                            break;
+                        }
+                        
+                        let type_match = check_node_type(&child, &step.node_type).unwrap_or(false);
+                        let cond_match = check_all_conditions(&child, &step.conditions).unwrap_or(false);
+                        
+                        if type_match && cond_match {
+                            eprintln!("[PERF]   Found match at child #{}, will recurse to step {}", child_count, current_step_idx + 1);
+                            if current_step_idx == steps.len() - 1 {
+                                // 最后一步，直接添加结果
+                                eprintln!("[PERF]     This is the last step, adding to results");
+                                results.push(child.clone());
+                            } else {
+                                // 继续匹配下一步
+                                let sub_results = find_elements_by_absolute_path(
+                                    automation, &child, steps, current_step_idx + 1
+                                )?;
+                                eprintln!("[PERF]     Recursion returned {} results", sub_results.len());
+                                results.extend(sub_results);
+                            }
+                        }
+                        
+                        match walker.GetNextSiblingElement(&child) {
+                            Ok(next) => child = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let elapsed = step_start.elapsed().as_millis();
+                eprintln!("[PERF] Step {} (Child) completed: {}ms, scanned {} children, found {} results", 
+                    current_step_idx, elapsed, child_count, results.len());
+            }
+            
+            XPathAxis::Descendant => {
+                let step_start = std::time::Instant::now();
+                
+                // 关键优化：如果当前步骤是空的 Descendant（node_type=None），
+                // 应该直接在后代中查找**下一个步骤**的元素，而不是遍历所有元素匹配空步骤
+                if step.node_type.is_none() && step.conditions.is_empty() {
+                    eprintln!("[PERF] Step {} is empty Descendant, skipping to next step", current_step_idx);
+                    
+                    // 检查是否有下一个步骤
+                    if current_step_idx + 1 >= steps.len() {
+                        // 没有后续步骤，返回当前上下文（不应该发生）
+                        return Ok(vec![context.clone()]);
+                    }
+                    
+                    // 直接在当前上下文的所有后代中查找下一个步骤
+                    let next_step = &steps[current_step_idx + 1];
+                    let walker = automation.RawViewWalker()?;
+                    let mut visited_count = 0usize;
+                    
+                    fn find_next_step_in_descendants(
+                        automation: &IUIAutomation,
+                        walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+                        element: &IUIAutomationElement,
+                        next_step: &XPathStep,
+                        steps: &[XPathStep],
+                        next_step_idx: usize,
+                        results: &mut Vec<IUIAutomationElement>,
+                        depth: usize,
+                        visited_count: &mut usize,
+                    ) -> Result<()> {
+                        if depth > 50 {
+                            return Ok(());
+                        }
+                        
+                        *visited_count += 1;
+                        
+                        if *visited_count % 1000 == 0 {
+                            eprintln!("[PERF]     Descendant scan progress: {} elements visited, {} found", 
+                                *visited_count, results.len());
+                        }
+                        
+                        unsafe {
+                            // 检查当前元素是否匹配下一个步骤
+                            let type_match = check_node_type(element, &next_step.node_type).unwrap_or(false);
+                            let cond_match = check_all_conditions(element, &next_step.conditions).unwrap_or(false);
+                            
+                            if type_match && cond_match {
+                                if next_step_idx == steps.len() - 1 {
+                                    results.push(element.clone());
+                                } else {
+                                    let sub_results = find_elements_by_absolute_path(
+                                        automation, element, steps, next_step_idx + 1
+                                    )?;
+                                    results.extend(sub_results);
+                                }
+                            }
+                            
+                            // 继续递归搜索
+                            if let Ok(mut child) = walker.GetFirstChildElement(element) {
+                                loop {
+                                    let _ = find_next_step_in_descendants(
+                                        automation, walker, &child, next_step, steps,
+                                        next_step_idx, results, depth + 1, visited_count
+                                    );
+                                    
+                                    match walker.GetNextSiblingElement(&child) {
+                                        Ok(next) => child = next,
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    
+                    if let Ok(mut child) = walker.GetFirstChildElement(context) {
+                        loop {
+                            let _ = find_next_step_in_descendants(
+                                automation, &walker, &child, next_step, steps,
+                                current_step_idx + 1, &mut results, 0, &mut visited_count
+                            );
+                            
+                            match walker.GetNextSiblingElement(&child) {
+                                Ok(next) => child = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    
+                    let elapsed = step_start.elapsed().as_millis();
+                    eprintln!("[PERF] Step {} (Descendant-skip) completed: {}ms, visited {} elements, found {} results", 
+                        current_step_idx, elapsed, visited_count, results.len());
+                } else {
+                    // 非空的 Descendant 步骤，正常处理（对于绝对路径中的 // 部分，允许递归搜索）
+                    // 例如: /Pane[@Name='X']//Button 表示在 Pane X 内递归查找 Button
+                    let walker = automation.RawViewWalker()?;
+                    let mut visited_count = 0usize;
+                    
+                    fn find_descendants(
+                        automation: &IUIAutomation,
+                        walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+                        element: &IUIAutomationElement,
+                        step: &XPathStep,
+                        steps: &[XPathStep],
+                        current_step_idx: usize,
+                        results: &mut Vec<IUIAutomationElement>,
+                        depth: usize,
+                        visited_count: &mut usize,
+                    ) -> Result<()> {
+                        if depth > 50 {
+                            return Ok(());
+                        }
+                        
+                        *visited_count += 1;
+                        
+                        if *visited_count % 1000 == 0 {
+                            eprintln!("[PERF]     Descendant scan progress: {} elements visited, {} found", 
+                                *visited_count, results.len());
+                        }
+                        
+                        unsafe {
+                            let type_match = check_node_type(element, &step.node_type).unwrap_or(false);
+                            let cond_match = check_all_conditions(element, &step.conditions).unwrap_or(false);
+                            
+                            if type_match && cond_match {
+                                if current_step_idx == steps.len() - 1 {
+                                    results.push(element.clone());
+                                } else {
+                                    let sub_results = find_elements_by_absolute_path(
+                                        automation, element, steps, current_step_idx + 1
+                                    )?;
+                                    results.extend(sub_results);
+                                }
+                            }
+                            
+                            if let Ok(mut child) = walker.GetFirstChildElement(element) {
+                                loop {
+                                    let _ = find_descendants(
+                                        automation, walker, &child, step, steps,
+                                        current_step_idx, results, depth + 1, visited_count
+                                    );
+                                    
+                                    match walker.GetNextSiblingElement(&child) {
+                                        Ok(next) => child = next,
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    
+                    if let Ok(mut child) = walker.GetFirstChildElement(context) {
+                        loop {
+                            let _ = find_descendants(
+                                automation, &walker, &child, step, steps,
+                                current_step_idx, &mut results, 0, &mut visited_count
+                            );
+                            
+                            match walker.GetNextSiblingElement(&child) {
+                                Ok(next) => child = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    
+                    let elapsed = step_start.elapsed().as_millis();
+                    eprintln!("[PERF] Step {} (Descendant) completed: {}ms, visited {} elements, found {} results", 
+                        current_step_idx, elapsed, visited_count, results.len());
+                }
+            }
+            
+            _ => {
+                // 其他轴不支持在绝对路径中使用
+                return Ok(vec![]);
+            }
+        }
+    }
+    
+    Ok(results)
 }
 
 /// 根据控件类型名称获取对应的 ID（预留用于未来扩展）
